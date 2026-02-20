@@ -1,151 +1,361 @@
 #include <SFML/Graphics.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+#include <optional>
+#include <unordered_map>
 #include <vector>
-#include <iostream>
 
-// Размер одной грани куба (например, 16x16 тайлов)
-const int N = 16;
-const float TILE_SIZE = 30.f;
+enum class Face { Top = 0, Bottom, Front, Back, Left, Right };
 
-enum Face { FRONT = 0, BACK = 1, TOP = 2, BOTTOM = 3, LEFT = 4, RIGHT = 5 };
-
-struct Player {
-    int face = FRONT;
-    int x = N / 2;
-    int y = N / 2;
+struct Axial {
+    int q{};
+    int r{};
 };
 
-class CubeMap {
+struct TileCoord {
+    Face face{};
+    int q{};
+    int r{};
+};
+
+namespace {
+constexpr std::array<Axial, 6> kDirections{
+    Axial{1, 0},   // east
+    Axial{1, -1},  // north-east
+    Axial{0, -1},  // north-west
+    Axial{-1, 0},  // west
+    Axial{-1, 1},  // south-west
+    Axial{0, 1}    // south-east
+};
+
+int faceIndex(Face f) { return static_cast<int>(f); }
+
+int64_t packKey(int q, int r) {
+    return (static_cast<int64_t>(q) << 32) ^ static_cast<uint32_t>(r);
+}
+
+sf::Color faceColor(Face f) {
+    switch (f) {
+        case Face::Front:
+            return {200, 220, 255};
+        case Face::Back:
+            return {220, 200, 255};
+        case Face::Left:
+            return {200, 255, 220};
+        case Face::Right:
+            return {255, 220, 200};
+        case Face::Top:
+            return {255, 245, 200};
+        case Face::Bottom:
+            return {200, 255, 255};
+    }
+    return sf::Color::White;
+}
+}  // namespace
+
+class CubeHexMap {
 public:
-    // Храним всё в одномерном массиве: 6 граней по N*N элементов
-    std::vector<int> data;
+    explicit CubeHexMap(int faceSize)
+        : size_(faceSize) {
+        offsets_[faceIndex(Face::Front)] = {size_, size_};
+        offsets_[faceIndex(Face::Right)] = {2 * size_, size_};
+        offsets_[faceIndex(Face::Back)] = {3 * size_, size_};
+        offsets_[faceIndex(Face::Left)] = {0, size_};
+        offsets_[faceIndex(Face::Top)] = {size_, 0};
+        offsets_[faceIndex(Face::Bottom)] = {size_, 2 * size_};
 
-    CubeMap() : data(6 * N * N, 0) {}
-
-    // Утилита для получения индекса в одномерном массиве
-    int getIndex(int face, int x, int y) const {
-        return face * (N * N) + y * N + x;
+        for (Face f : {Face::Top, Face::Bottom, Face::Front, Face::Back, Face::Left, Face::Right}) {
+            for (int q = 0; q < size_; ++q) {
+                for (int r = 0; r < size_; ++r) {
+                    TileCoord tile{f, q, r};
+                    tiles_.push_back(tile);
+                    Axial g = global(tile);
+                    lookup_[packKey(g.q, g.r)] = tile;
+                }
+            }
+        }
     }
 
-    // Логика перемещения с переходами между гранями
-    void movePlayer(Player& p, int dx, int dy) {
-        int nx = p.x + dx;
-        int ny = p.y + dy;
-        int nf = p.face;
+    [[nodiscard]] const std::vector<TileCoord>& tiles() const { return tiles_; }
 
-        // --- Обработка выхода за границы грани ---
-
-        // ВЫХОД ВВЕРХ (Y < 0)
-        if (ny < 0) {
-            if (nf == FRONT)  { nf = TOP;    nx = p.x;     ny = N - 1; }
-            else if (nf == TOP)    { nf = BACK;   nx = N-1-p.x; ny = 0;     } // Разворот на полюсе
-            else if (nf == BACK)   { nf = BOTTOM; nx = N-1-p.x; ny = 0;     } // Разворот
-            else if (nf == BOTTOM) { nf = FRONT;  nx = p.x;     ny = N - 1; }
-            else if (nf == LEFT)   { nf = TOP;    nx = 0;       ny = p.x;   } // Поворот на 90
-            else if (nf == RIGHT)  { nf = TOP;    nx = N - 1;   ny = N-1-p.x;}
-        }
-        // ВЫХОД ВНИЗ (Y >= N)
-        else if (ny >= N) {
-            if (nf == FRONT)  { nf = BOTTOM; nx = p.x;     ny = 0;     }
-            else if (nf == BOTTOM) { nf = BACK;   nx = N-1-p.x; ny = N - 1; }
-            else if (nf == BACK)   { nf = TOP;    nx = N-1-p.x; ny = N - 1; }
-            else if (nf == TOP)    { nf = FRONT;  nx = p.x;     ny = 0;     }
-            else if (nf == LEFT)   { nf = BOTTOM; nx = 0;       ny = N-1-p.x;}
-            else if (nf == RIGHT)  { nf = BOTTOM; nx = N - 1;   ny = p.x;   }
-        }
-        // ВЫХОД ВЛЕВО (X < 0)
-        else if (nx < 0) {
-            if (nf == FRONT)  { nf = LEFT;   nx = N - 1;   ny = p.y; }
-            else if (nf == LEFT)   { nf = BACK;   nx = N - 1;   ny = p.y; }
-            else if (nf == BACK)   { nf = RIGHT;  nx = N - 1;   ny = p.y; }
-            else if (nf == RIGHT)  { nf = FRONT;  nx = N - 1;   ny = p.y; }
-            else if (nf == TOP)    { nf = LEFT;   nx = p.y;     ny = 0;   }
-            else if (nf == BOTTOM) { nf = LEFT;   nx = N-1-p.y; ny = N - 1; }
-        }
-        // ВЫХОД ВПРАВО (X >= N)
-        else if (nx >= N) {
-            if (nf == FRONT)  { nf = RIGHT;  nx = 0;       ny = p.y; }
-            else if (nf == RIGHT)  { nf = BACK;   nx = 0;       ny = p.y; }
-            else if (nf == BACK)   { nf = LEFT;   nx = 0;       ny = p.y; }
-            else if (nf == LEFT)   { nf = FRONT;  nx = 0;       ny = p.y; }
-            else if (nf == TOP)    { nf = RIGHT;  nx = N-1-p.y; ny = 0;   }
-            else if (nf == BOTTOM) { nf = RIGHT;  nx = p.y;     ny = N - 1; }
-        } else {
-            // Если не вышли за границы
-            p.x = nx;
-            p.y = ny;
-            return;
-        }
-
-        // Обновляем позицию игрока после перехода
-        p.face = nf;
-        p.x = nx;
-        p.y = ny;
+    [[nodiscard]] Axial global(const TileCoord& t) const {
+        Axial off = offsets_[faceIndex(t.face)];
+        return {off.q + t.q, off.r + t.r};
     }
+
+    [[nodiscard]] std::optional<TileCoord> neighbor(const TileCoord& from, int dir) const {
+        Axial g = global(from);
+        Axial delta = kDirections[dir];
+        int nextQ = wrapQ(g.q + delta.q);
+        int nextR = g.r + delta.r;
+
+        if (auto it = lookup_.find(packKey(nextQ, nextR)); it != lookup_.end()) {
+            return it->second;
+        }
+
+        return seamNeighbor(from, dir);
+    }
+
+    [[nodiscard]] int width() const { return 4 * size_; }
+
+    [[nodiscard]] int faceSize() const { return size_; }
+
+private:
+    int wrapQ(int q) const {
+        int w = width();
+        int mod = q % w;
+        if (mod < 0) mod += w;
+        return mod;
+    }
+
+    std::optional<TileCoord> seamNeighbor(const TileCoord& from, int dir) const {
+        const int last = size_ - 1;
+        switch (from.face) {
+            case Face::Right:
+                if ((dir == 1 || dir == 2) && from.r == 0) {
+                    return TileCoord{Face::Top, last, from.q};
+                }
+                if ((dir == 4 || dir == 5) && from.r == last) {
+                    return TileCoord{Face::Bottom, last, from.q};
+                }
+                if (dir == 0 && from.q == last) {
+                    return TileCoord{Face::Back, 0, from.r};
+                }
+                break;
+            case Face::Left:
+                if ((dir == 1 || dir == 2) && from.r == 0) {
+                    return TileCoord{Face::Top, 0, from.q};
+                }
+                if ((dir == 4 || dir == 5) && from.r == last) {
+                    return TileCoord{Face::Bottom, 0, from.q};
+                }
+                if (dir == 3 && from.q == 0) {
+                    return TileCoord{Face::Back, last, from.r};
+                }
+                break;
+            case Face::Back:
+                if ((dir == 1 || dir == 2) && from.r == 0) {
+                    return TileCoord{Face::Top, last - from.q, 0};
+                }
+                if ((dir == 4 || dir == 5) && from.r == last) {
+                    return TileCoord{Face::Bottom, last - from.q, last};
+                }
+                if (dir == 0 && from.q == last) {
+                    return TileCoord{Face::Left, 0, from.r};
+                }
+                if (dir == 3 && from.q == 0) {
+                    return TileCoord{Face::Right, last, from.r};
+                }
+                break;
+            case Face::Top:
+                if ((dir == 1 || dir == 2) && from.r == 0) {
+                    return TileCoord{Face::Back, last - from.q, 0};
+                }
+                if (dir == 0 && from.q == last) {
+                    return TileCoord{Face::Right, from.r, 0};
+                }
+                if (dir == 3 && from.q == 0) {
+                    return TileCoord{Face::Left, from.r, 0};
+                }
+                break;
+            case Face::Bottom:
+                if ((dir == 4 || dir == 5) && from.r == last) {
+                    return TileCoord{Face::Back, last - from.q, last};
+                }
+                if (dir == 0 && from.q == last) {
+                    return TileCoord{Face::Right, from.r, last};
+                }
+                if (dir == 3 && from.q == 0) {
+                    return TileCoord{Face::Left, from.r, last};
+                }
+                break;
+            case Face::Front:
+                // All edges of the front are already connected through the lookup.
+                break;
+        }
+        return std::nullopt;
+    }
+
+    int size_{};
+    std::array<Axial, 6> offsets_{};
+    std::unordered_map<int64_t, TileCoord> lookup_;
+    std::vector<TileCoord> tiles_;
+};
+
+sf::Vector2f axialToPixel(const Axial& a, float hexRadius) {
+    const float x = hexRadius * std::sqrt(3.f) * (static_cast<float>(a.q) + static_cast<float>(a.r) * 0.5f);
+    const float y = hexRadius * 1.5f * static_cast<float>(a.r);
+    return {x, y};
+}
+
+sf::Vector2f faceLocalPixel(const TileCoord& t, float hexRadius) {
+    Axial a{t.q, t.r};
+    return axialToPixel(a, hexRadius);
+}
+
+sf::Vector3f cubeFaceToDirection(const TileCoord& t, float hexRadius, int faceSize) {
+    const float maxX = std::sqrt(3.f) * hexRadius * (static_cast<float>(faceSize - 1) * 1.5f);
+    const float maxY = 1.5f * hexRadius * static_cast<float>(faceSize - 1);
+    sf::Vector2f p = faceLocalPixel(t, hexRadius);
+    // Center on face and normalize to [-1, 1]
+    sf::Vector2f centered{p.x - maxX * 0.5f, p.y - maxY * 0.5f};
+    sf::Vector2f uv{
+        std::clamp(centered.x / (maxX * 0.5f), -1.f, 1.f),
+        std::clamp(centered.y / (maxY * 0.5f), -1.f, 1.f)};
+
+    sf::Vector3f dir;
+    switch (t.face) {
+        case Face::Front:
+            dir = {uv.x, uv.y, 1.f};
+            break;
+        case Face::Back:
+            dir = {-uv.x, uv.y, -1.f};
+            break;
+        case Face::Left:
+            dir = {-1.f, uv.y, uv.x};
+            break;
+        case Face::Right:
+            dir = {1.f, uv.y, -uv.x};
+            break;
+        case Face::Top:
+            dir = {uv.x, 1.f, -uv.y};
+            break;
+        case Face::Bottom:
+            dir = {uv.x, -1.f, uv.y};
+            break;
+    }
+    const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    return {dir.x / len, dir.y / len, dir.z / len};
+}
+
+sf::Vector2f projectToSphere(const TileCoord& t, float hexRadius, int faceSize, float sphereRadius) {
+    sf::Vector3f dir = cubeFaceToDirection(t, hexRadius, faceSize);
+    const float lon = std::atan2(dir.x, dir.z);   // [-pi, pi]
+    const float lat = std::asin(dir.y);           // [-pi/2, pi/2]
+    return {lon * sphereRadius, -lat * sphereRadius};
+}
+
+sf::Vector3f rotateY(const sf::Vector3f& v, float radians) {
+    const float c = std::cos(radians);
+    const float s = std::sin(radians);
+    return {c * v.x + s * v.z, v.y, -s * v.x + c * v.z};
+}
+
+sf::Vector3f rotateX(const sf::Vector3f& v, float radians) {
+    const float c = std::cos(radians);
+    const float s = std::sin(radians);
+    return {v.x, c * v.y - s * v.z, s * v.y + c * v.z};
+}
+
+struct Camera {
+    float yaw{0.f};
+    float pitch{0.f};
+    float fov{60.f * std::numbers::pi_v<float> / 180.f};
 };
 
 int main() {
-    sf::RenderWindow window(sf::VideoMode({1280, 720}), "Cube Map 2D Walk");
-    CubeMap world;
-    Player player;
+    constexpr int faceSize = 12;
+    constexpr float hexRadius = 22.f;
 
+    CubeHexMap map(faceSize);
+    TileCoord cursor{Face::Front, faceSize / 2, faceSize / 2};
+    const float sphereRadius = hexRadius * static_cast<float>(faceSize);
+    Camera camera;
+
+    sf::RenderWindow window(sf::VideoMode({1280u, 720u}), "Hex sphere projection", sf::Style::Close);
     window.setFramerateLimit(60);
 
-    sf::View camera(sf::FloatRect({0, 0}, {1280, 720}));
-    float zoomLevel = 1.0f;
+    sf::CircleShape hex(hexRadius, 6);
+    hex.setOrigin({hexRadius, hexRadius});
+    hex.setRotation(sf::degrees(30.f));  // pointy-top orientation
 
-    // Смещения для отрисовки "креста" развертки
-    sf::Vector2f offsets[6] = {
-        {1, 1}, // FRONT
-        {3, 1}, // BACK
-        {1, 0}, // TOP
-        {1, 2}, // BOTTOM
-        {0, 1}, // LEFT
-        {2, 1}  // RIGHT
-    };
+    sf::CircleShape cursorShape(hex);
+    cursorShape.setFillColor(sf::Color::Transparent);
+    cursorShape.setOutlineColor(sf::Color::Black);
+    cursorShape.setOutlineThickness(2.5f);
 
+    sf::Vector2f camOffset{window.getSize().x * 0.5f, window.getSize().y * 0.5f};
+
+    sf::Clock clock;
     while (window.isOpen()) {
+        const float dt = clock.restart().asSeconds();
         while (auto event = window.pollEvent()) {
-            if (event->is<sf::Event::Closed>()) window.close();
-
-            if (event->is<sf::Event::KeyPressed>()) {
-                const auto& key = event->getIf<sf::Event::KeyPressed>()->code;
-                if (key == sf::Keyboard::Key::W) world.movePlayer(player, 0, -1);
-                if (key == sf::Keyboard::Key::S) world.movePlayer(player, 0, 1);
-                if (key == sf::Keyboard::Key::A) world.movePlayer(player, -1, 0);
-                if (key == sf::Keyboard::Key::D) world.movePlayer(player, 1, 0);
-            }
-
-            if (event->is<sf::Event::MouseWheelScrolled>()) {
-                const auto& scroll = event->getIf<sf::Event::MouseWheelScrolled>();
-                if (scroll->delta > 0) zoomLevel *= 0.9f; // Приблизить
-                else zoomLevel *= 1.1f;                  // Отдалить
+            if (event->is<sf::Event::Closed>()) {
+                window.close();
             }
         }
 
-        window.clear(sf::Color(30, 30, 30));
+        // Camera rotation around sphere
+        const float rotSpeed = 1.4f;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Left)) camera.yaw -= rotSpeed * dt;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Right)) camera.yaw += rotSpeed * dt;
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Up)) camera.pitch = std::clamp(camera.pitch + rotSpeed * dt, -1.2f, 1.2f);
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Down)) camera.pitch = std::clamp(camera.pitch - rotSpeed * dt, -1.2f, 1.2f);
 
-        // Отрисовка сетки
-        sf::RectangleShape tile(sf::Vector2f(TILE_SIZE - 2, TILE_SIZE - 2));
+        // Cursor movement on key press (hex grid directions)
+        auto tryMove = [&](int dir) {
+            if (auto next = map.neighbor(cursor, dir)) {
+                cursor = *next;
+            }
+        };
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::D)) tryMove(0);  // east
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::W)) tryMove(1);  // north-east
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Q)) tryMove(2);  // north-west
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::A)) tryMove(3);  // west
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::Z)) tryMove(4);  // south-west
+        if (sf::Keyboard::isKeyPressed(sf::Keyboard::Key::S)) tryMove(5);  // south-east
 
-        for (int f = 0; f < 6; ++f) {
-            for (int y = 0; y < N; ++y) {
-                for (int x = 0; x < N; ++x) {
-                    // Позиция грани + позиция тайла
-                    float px = (offsets[f].x * N * TILE_SIZE) + (x * TILE_SIZE) + 50;
-                    float py = (offsets[f].y * N * TILE_SIZE) + (y * TILE_SIZE) + 50;
+        window.clear(sf::Color(25, 30, 38));
 
-                    tile.setPosition({px, py});
+        const auto winSize = window.getSize();
+        const float focal = 0.5f * static_cast<float>(winSize.y) / std::tan(camera.fov * 0.5f);
+        const float nearZ = 0.1f;
 
-                    // Красим игрока в красный, остальное в зависимости от грани
-                    if (player.face == f && player.x == x && player.y == y) {
-                        tile.setFillColor(sf::Color::Red);
-                    } else {
-                        // Разные цвета для разных граней, чтобы видеть переходы
-                        tile.setFillColor(sf::Color(50 + f * 30, 100, 150));
-                    }
+        struct Projected {
+            sf::Vector2f screen;
+            float depth;
+            float scale;
+            TileCoord tile;
+        };
+        std::vector<Projected> projected;
+        projected.reserve(map.tiles().size());
 
-                    window.draw(tile);
-                }
+        for (const TileCoord& tile : map.tiles()) {
+            sf::Vector3f dir = cubeFaceToDirection(tile, hexRadius, map.faceSize());
+            sf::Vector3f pos3D{dir.x * sphereRadius, dir.y * sphereRadius, dir.z * sphereRadius};
+            pos3D = rotateY(pos3D, camera.yaw);
+            pos3D = rotateX(pos3D, camera.pitch);
+
+            if (pos3D.z <= nearZ) continue;  // behind camera or too close
+
+            float scale = focal / pos3D.z;
+            float sx = pos3D.x * scale + camOffset.x;
+            float sy = -pos3D.y * scale + camOffset.y;
+            projected.push_back(Projected{{sx, sy}, pos3D.z, scale, tile});
+        }
+
+        std::sort(projected.begin(), projected.end(), [](const Projected& a, const Projected& b) {
+            return a.depth > b.depth;  // far-to-near painter's order
+        });
+
+        for (const Projected& p : projected) {
+            float radiusOnScreen = hexRadius * p.scale;
+            if (radiusOnScreen < 1.f) continue;  // too small to see
+
+            hex.setScale({p.scale, p.scale});
+            hex.setPosition(p.screen);
+            hex.setFillColor(faceColor(p.tile.face));
+            hex.setOutlineThickness(std::max(0.5f, 1.f * p.scale));
+            hex.setOutlineColor(sf::Color(40, 40, 40));
+            window.draw(hex);
+
+            if (p.tile.face == cursor.face && p.tile.q == cursor.q && p.tile.r == cursor.r) {
+                cursorShape.setScale({p.scale, p.scale});
+                cursorShape.setPosition(p.screen);
+                window.draw(cursorShape);
             }
         }
 
